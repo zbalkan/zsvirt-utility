@@ -2798,7 +2798,8 @@ def is_bad_vm_root_volume(vm_root_volume):
 @bash.in_bash
 def get_running_vm_root_volume_on_vg(vgUuid):
     # type: (str) -> list[VmStruct]
-    return [vm for vm in get_running_vms_using_vg(vgUuid) if vm.root_volume.startswith("/dev/" + vgUuid)]
+    return [vm for vm in get_running_vms_using_vg(vgUuid)
+            if vm.root_volume and vm.root_volume.startswith("/dev/" + vgUuid + "/")]
 
 
 def get_running_vms_using_vg(vgUuid):
@@ -2810,15 +2811,14 @@ def get_running_vms_using_vg(vgUuid):
             continue
 
         xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
-        if not '/dev/' + vgUuid in xml:
+        if '/dev/' + vgUuid + '/' not in xml:
             continue
 
         vm = VmStruct()
         vm.uuid = xs[0]
         vm.pid = linux.get_vm_pid(vm.uuid)
         vm.load_from_xml(xml)
-        if not vm.root_volume:
-            logger.warn("found strange vm[pid: %s, uuid: %s], can not find boot volume" % (vm.pid, vm.uuid))
+        if not any(volume.startswith("/dev/" + vgUuid + "/") for volume in vm.volumes):
             continue
 
         vms.append(vm)
