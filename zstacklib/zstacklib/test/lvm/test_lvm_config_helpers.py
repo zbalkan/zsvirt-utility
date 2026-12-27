@@ -165,6 +165,29 @@ else echo "$1 ${!#}" >> %s; [ "${!#}" = my--vg-vol1 ] && exit %d; exit 0; fi""" 
         self.assertEqual(2, len(calls))
 
 
+class WatchdogRuntimeStatusTest(unittest.TestCase):
+    def setUp(self):
+        self.bash = Mock()
+        self.bash.in_bash = identity
+        self.ns = load_definitions('sanlock.py', {'get_running_watchdog_fire_timeout'},
+                                   dict(bash=self.bash, logger=logging.getLogger(__name__)))
+
+    def test_running_value_is_reported_only_when_unambiguous(self):
+        for rc, output, expected in [
+            (0, 'watchdog_fire_timeout=60', 60),
+            (0, ' watchdog_fire_timeout = 1 ', 1),
+            (0, '', None),
+            (0, 'watchdog_fire_timeout=unknown', None),
+            (0, 'watchdog_fire_timeout=0', None),
+            (0, 'watchdog_fire_timeout=1\nwatchdog_fire_timeout=60', None),
+            (1, 'watchdog_fire_timeout=60', None),
+        ]:
+            self.bash.bash_ro.return_value = (rc, output)
+            self.assertEqual(expected, self.ns['get_running_watchdog_fire_timeout']())
+        self.bash.bash_ro.side_effect = RuntimeError('status unavailable')
+        self.assertIsNone(self.ns['get_running_watchdog_fire_timeout']())
+
+
 class LvmlockdOptionalSyslogTest(unittest.TestCase):
     def configure(self, directory, existing):
         self.files = {}
