@@ -54,6 +54,7 @@ class ConnectRsp(AgentRsp):
         self.hostId = None
         self.vgLvmUuid = None
         self.hostUuid = None
+        self.runningWatchdogFireTimeout = None
 
 
 class RevertVolumeFromSnapshotRsp(AgentRsp):
@@ -803,6 +804,7 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
         rsp.hostId = lvm.get_running_host_id(cmd.vgUuid)
         rsp.vgLvmUuid = lvm.get_vg_lvm_uuid(cmd.vgUuid)
         rsp.hostUuid = cmd.hostUuid
+        rsp.runningWatchdogFireTimeout = sanlock.get_running_watchdog_fire_timeout()
         rsp.lunCapacities = lvm.get_lun_capacities_from_vg(cmd.vgUuid, self.vgs_path_and_wwid)
         return jsonobject.dumps(rsp)
 
