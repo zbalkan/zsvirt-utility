@@ -773,6 +773,7 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
 
         lvm.check_stuck_vglk_and_gllk()
         running_lockspace = sanlock.get_lockspace(cmd.vgUuid)
+        lease_lost = not running_lockspace or lvm.is_lease_lost(cmd.vgUuid)
         if not running_lockspace:
             logger.info("connect: remove stale device maps for %s before lock start" % cmd.vgUuid)
             lvm.remove_device_map_for_vg(cmd.vgUuid)
@@ -790,6 +791,9 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
             lvm.drop_vg_lock(cmd.vgUuid)
             logger.debug("restarting vg %s lock..." % cmd.vgUuid)
             lvm.start_vg_lock(cmd.vgUuid, cmd.hostId, retry_times_for_checking_vg_lockspace)
+
+        if lease_lost:
+            lvm.stop_vms_that_lost_volumes(cmd.vgUuid)
 
         # lvm.clean_vg_exists_host_tags(cmd.vgUuid, cmd.hostUuid, HEARTBEAT_TAG)
         # lvm.add_vg_tag(cmd.vgUuid, "%s::%s::%s::%s" % (HEARTBEAT_TAG, cmd.hostUuid, time.time(), linux.get_hostname()))
