@@ -1738,6 +1738,61 @@ def _need_retry_active_lv(arg, exception):
         logger.warn("stop waiting lv[path:%s] lock owner: %s" % (path, e))
         return False
 
+def get_other_exclusive_owner(path):
+    # type: (str) -> str
+    """Return the id of another host that owns the volume lease exclusively, or None.
+
+    None also covers "cannot tell": callers act only on a proof that the volume was taken over.
+    """
+    try:
+        lv_attr = get_lv_attr(path, "lv_uuid", "lv_lockargs")
+        vg_uuid = get_vg_uuid(path)
+        _, local_host_id, lvmlock_path = get_lockspace(vg_uuid).split(":")[:3]
+        lease_size = sanlock.sector_size_to_align_size(sanlock.get_sector_size(vg_uuid))
+        lock_offset = int(lv_attr.get("lv_lockargs").rsplit(":", 1)[-1])
+        r, o, e = sanlock.direct_dump_resource(lvmlock_path, lock_offset, size=lease_size)
+        if r != 0:
+            raise Exception(e)
+        resource = sanlock.Resource(o, local_host_id, align_size=lease_size)
+        if resource.resource_name != lv_attr.get("lv_uuid"):
+            raise Exception("unexpected resource %s" % resource.resource_name)
+    except Exception as e:
+        logger.warn("cannot read the lease owner of lv[path:%s]: %s" % (path, e))
+        return None
+
+    if resource.lock_type != 'ex' or resource.owners[0] == str(int(local_host_id)):
+        return None
+    return resource.owners[0]
+
+
+def is_lease_lost(vg_uuid):
+    # type: (str) -> bool
+    """sanlock still lists a lockspace whose lease has expired while processes that use it are running."""
+    record = sanlock.SanlockClientStatusParser().get_lockspace_record(vg_uuid)
+    return record is None or record.is_space_dead()
+
+
+def stop_vms_that_lost_volumes(vg_uuid):
+    # type: (str) -> list[str]
+    """Stop VMs of this host whose volumes were taken over by another host while it had no valid lease."""
+    stopped = []
+    for vm in get_running_vms_using_vg(vg_uuid):
+        if not vm.pid:
+            continue
+        for volume in vm.volumes:
+            if not volume.startswith("/dev/%s/" % vg_uuid):
+                continue
+            owner = get_other_exclusive_owner(volume)
+            if owner is None:
+                continue
+            logger.warn("volume %s of vm[uuid:%s, pid:%s] is owned by host[hostId:%s] now, stop the stale vm" %
+                        (volume, vm.uuid, vm.pid, owner))
+            linux.kill_process(vm.pid, is_exception=False, is_graceful=False)
+            stopped.append(vm.uuid)
+            break
+    return stopped
+
+
 @linux.retry_with_check(handler=_need_retry_active_lv)
 def active_lv_with_check(path, shared=False):
     active_lv(path, shared)
@@ -2742,6 +2797,11 @@ def is_bad_vm_root_volume(vm_root_volume):
 @bash.in_bash
 def get_running_vm_root_volume_on_vg(vgUuid):
     # type: (str) -> list[VmStruct]
+    return [vm for vm in get_running_vms_using_vg(vgUuid) if vm.root_volume.startswith("/dev/" + vgUuid)]
+
+
+def get_running_vms_using_vg(vgUuid):
+    # type: (str) -> list[VmStruct]
     vms = []
     for file_name in linux.listdir(LIVE_LIBVIRT_XML_DIR):
         xs = file_name.split(".")
@@ -2760,8 +2820,7 @@ def get_running_vm_root_volume_on_vg(vgUuid):
             logger.warn("found strange vm[pid: %s, uuid: %s], can not find boot volume" % (vm.pid, vm.uuid))
             continue
 
-        if vm.root_volume.startswith("/dev/" + vgUuid):
-            vms.append(vm)
+        vms.append(vm)
     return vms
 
 
