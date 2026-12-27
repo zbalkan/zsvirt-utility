@@ -55,6 +55,7 @@ def fixture_plugin(no_way=True, network_ok=True, next_generation=1):
         setattr(plugin, name, lambda *args, _name=name: env[_name](plugin, *args))
     plugin.report_storage_status = lambda *args, **kwargs: events.append(('storage', args))
     plugin.report_self_fencer_triggered = lambda *args: events.append(('fenced', args))
+    plugin.report_vms_survived_fencer = lambda *args: events.append(('survived', args))
 
     def notify(vgs):
         events.append(('notify-ready', plugin.get_alive_fencer_ps_uuids()))
@@ -205,6 +206,7 @@ def test_surviving_vm_keeps_fence_incomplete():
     heartbeat()
     assert not plugin.sblk_health_checker.fired_vgs
     assert not any(event[0] in ('fenced', 'drop-lock', 'clean-network') for event in events)
+    assert events.count(('survived', ('vg', ['stuck']))) == 2
 
 
 @pytest.mark.parametrize('stat', [None, proc_stat('999')], ids=['exited', 'pid-reused'])
@@ -246,3 +248,21 @@ def test_vm_without_pid_does_not_abort_the_fence(pid):
     # /proc//stat is the same file as /proc/stat and has another format
     env = load_methods(('_get_pid_start_ticks',), {'linux': NS(read_file=lambda path: 'cpu  1 2 3')})
     assert env['_get_pid_start_ticks'](pid) is None
+
+
+@pytest.mark.parametrize('config,sent', [({'url': 'http://mn', 'host': 'host-uuid'}, 1), ({'url': None, 'host': 'host-uuid'}, 0)])
+def test_surviving_vms_are_reported_to_the_management_node(config, sent):
+    posts = []
+    env = load_methods(('report_vms_survived_fencer',), {
+        'kvmagent': NS(SEND_COMMAND_URL='url', HOST_UUID='host'), 'logger': NS(warn=lambda *args: None),
+        'thread': NS(AsyncThread=lambda fn: fn), 'http': NS(json_dump_post=lambda *args: posts.append(args))})
+    env['report_vms_survived_fencer'](NS(config=config), 'vg', ['stuck'])
+    assert posts == [('http://mn', {'hostUuid': 'host-uuid', 'primaryStorageUuid': 'vg', 'vmUuids': ['stuck']},
+                      {'commandpath': '/ha/events/vm-survived-fencer'})] * sent
+
+
+@pytest.mark.parametrize('name', ['report_vms_survived_fencer', 'report_self_fencer_triggered'])
+def test_reports_do_not_block_the_fencer(name):
+    started = []
+    load_methods((name,), {'thread': NS(AsyncThread=lambda fn: started.append(fn.__name__) or fn)})
+    assert started == [name]

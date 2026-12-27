@@ -2462,6 +2462,7 @@ class HaPlugin(kvmagent.KvmAgent):
             if surviving:
                 logger.warn("sharedblock fencer for vg %s is incomplete, vms %s are still running, will retry" %
                             (vg, [vm.uuid for vm, _ in surviving]))
+                self.report_vms_survived_fencer(vg, [vm.uuid for vm, _ in surviving])
                 return False
 
             lvm.remove_partial_lv_dm(vg)
@@ -3072,6 +3073,18 @@ class HaPlugin(kvmagent.KvmAgent):
     def configure(self, config):
         self.config = config
 
+
+    @thread.AsyncThread
+    def report_vms_survived_fencer(self, ps_uuid, vm_uuids):
+        # type: (str, list[str]) -> None
+        url = self.config.get(kvmagent.SEND_COMMAND_URL)
+        host_uuid = self.config.get(kvmagent.HOST_UUID)
+        if not url or not host_uuid:
+            logger.warn('cannot find SEND_COMMAND_URL or HOST_UUID, unable to report vms%s that survived the fencer' % vm_uuids)
+            return
+
+        http.json_dump_post(url, {'hostUuid': host_uuid, 'primaryStorageUuid': ps_uuid, 'vmUuids': vm_uuids},
+                            {'commandpath': '/ha/events/vm-survived-fencer'})
 
     @thread.AsyncThread
     def report_self_fencer_triggered(self, ps_uuids, vm_uuids_string=None):
