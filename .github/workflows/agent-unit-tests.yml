@@ -3,7 +3,7 @@ name: Agent unit tests
 
 on:
   push:
-    branches: ["testing", "ci/**"]
+    branches: ["ci/combined-agent-followups"]
   pull_request:
     branches: ["testing"]
 
