@@ -3088,7 +3088,12 @@ def get_retry_times_for_checking_vg_lockspace():
         return 15
 
 
-def config_lvm(host_id, all_disk_paths, vg_uuid, host_uuid, default_sanlock_lv_size, host_os_type, enable_lvmetad):
+def config_lvm(host_id, all_disk_paths, vg_uuid, host_uuid, default_sanlock_lv_size, host_os_type, enable_lvmetad,
+               watchdog_fire_timeout=None):
+    # watchdog_fire_timeout: seconds that the other hosts wait after a lease of this lockspace has expired
+    # before they take it over. Every host must use a value that is long enough for the watchdog of every
+    # other host to fire, so roll it out to all hosts before enabling a watchdog on any of them.
+    # sanlock reads it only when it starts: a host that is already running keeps the old value until then.
     backup_lvm_config()
     config = get_lvm_default_config()
     lvmlockd_lock_retries = 6
@@ -3130,7 +3135,7 @@ def config_lvm(host_id, all_disk_paths, vg_uuid, host_uuid, default_sanlock_lv_s
     modify_sanlock_config("debug_renew", 1)
     modify_sanlock_config("use_watchdog", 0)
     modify_sanlock_config("max_sectors_kb", "ignore")
-    modify_sanlock_config("watchdog_fire_timeout", 1)
+    modify_sanlock_config("watchdog_fire_timeout", max(1, int(watchdog_fire_timeout or 1)))
     modify_sanlock_config("kill_grace_seconds", 40)
     modify_sanlock_config("zstack_vglock_timeout", 0)
     modify_sanlock_config("use_zstack_vglock_timeout", 0)

@@ -114,6 +114,13 @@ devices {
             self.assertIn('use_lvmlockd=1', self.files[path])
 
 
+    def test_takeover_wait_is_configurable_and_unchanged_by_default(self):
+        for value, expected in [(None, 1), (0, 1), (60, 60), ('60', 60)]:
+            self.ns['modify_sanlock_config'].reset_mock()
+            self.ns['config_lvm'](36, ['/dev/mapper/mpatha'], 'vg-uuid', 'host-uuid', 40, 'rhel', True, value)
+            self.ns['modify_sanlock_config'].assert_any_call('watchdog_fire_timeout', expected)
+
+
 class LvmlockdOptionalSyslogTest(unittest.TestCase):
     def configure(self, directory, existing):
         self.files = {}
