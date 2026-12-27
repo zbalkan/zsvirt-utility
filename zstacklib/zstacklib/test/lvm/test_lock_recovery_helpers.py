@@ -258,12 +258,14 @@ class RecoveryHelpersTest(unittest.TestCase):
         boot = '<boot order="1"/>'
         files = {'data.xml': xml % (disk % ('other', boot), disk % ('vg', '')),
                  'root.xml': xml % (disk % ('vg', boot), ''),
-                 'none.xml': xml % (disk % ('other', boot), '')}
+                 'none.xml': xml % (disk % ('other', boot), ''),
+                 'prefix.xml': xml % (disk % ('vg-other', boot), ''),
+                 'unmarked.xml': xml % (disk % ('vg', ''), '')}
         self.lvm.update(LIVE_LIBVIRT_XML_DIR='/run', os=os, etree=etree)
         self.linux.listdir = Mock(return_value=sorted(files))
         self.linux.read_file = lambda path: files[path.split('/')[-1]]
         self.linux.get_vm_pid = Mock(return_value='1')
-        self.assertEqual(['data', 'root'], [vm.uuid for vm in self.lvm['get_running_vms_using_vg']('vg')])
+        self.assertEqual(['data', 'root', 'unmarked'], [vm.uuid for vm in self.lvm['get_running_vms_using_vg']('vg')])
         self.assertEqual(['root'], [vm.uuid for vm in self.lvm['get_running_vm_root_volume_on_vg']('vg')])
 
     def test_lease_is_lost_if_the_lockspace_is_dead_or_missing(self):
