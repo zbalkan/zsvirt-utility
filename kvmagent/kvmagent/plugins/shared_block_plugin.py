@@ -746,7 +746,8 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
             allDiskPaths.add("/dev/vd*")
 
         lvm.config_lvm(cmd.hostId, allDiskPaths, cmd.vgUuid, cmd.hostUuid, DEFAULT_SANLOCK_LV_SIZE,
-                       kvmagent.get_host_os_type(), cmd.enableLvmetad)
+                       kvmagent.get_host_os_type(), cmd.enableLvmetad, cmd.watchdogFireTimeout,
+                       cmd.blockVolumesOnLeaseLoss is True)
 
         lvm.start_lock_service(cmd.ioTimeout)
         logger.debug("find/create vg %s lock..." % cmd.vgUuid)
@@ -773,6 +774,7 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
 
         lvm.check_stuck_vglk_and_gllk()
         running_lockspace = sanlock.get_lockspace(cmd.vgUuid)
+        lease_lost = not running_lockspace or lvm.is_lease_lost(cmd.vgUuid)
         if not running_lockspace:
             logger.info("connect: remove stale device maps for %s before lock start" % cmd.vgUuid)
             lvm.remove_device_map_for_vg(cmd.vgUuid)
@@ -790,6 +792,9 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
             lvm.drop_vg_lock(cmd.vgUuid)
             logger.debug("restarting vg %s lock..." % cmd.vgUuid)
             lvm.start_vg_lock(cmd.vgUuid, cmd.hostId, retry_times_for_checking_vg_lockspace)
+
+        if lease_lost:
+            lvm.stop_vms_that_lost_volumes(cmd.vgUuid)
 
         # lvm.clean_vg_exists_host_tags(cmd.vgUuid, cmd.hostUuid, HEARTBEAT_TAG)
         # lvm.add_vg_tag(cmd.vgUuid, "%s::%s::%s::%s" % (HEARTBEAT_TAG, cmd.hostUuid, time.time(), linux.get_hostname()))
@@ -2214,7 +2219,8 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
         # Step 2: configure LVM
         logger.info("takeover[2/7] begin LVM config: vgUuid=%s" % cmd.vgUuid)
         lvm.config_lvm(cmd.hostId, allDiskPaths, cmd.vgUuid, cmd.hostUuid, DEFAULT_SANLOCK_LV_SIZE,
-                       kvmagent.get_host_os_type(), cmd.enableLvmetad)
+                       kvmagent.get_host_os_type(), cmd.enableLvmetad, cmd.watchdogFireTimeout,
+                       cmd.blockVolumesOnLeaseLoss is True)
         logger.info("takeover[2/7] done LVM config: vgUuid=%s" % cmd.vgUuid)
 
         # Step 3: start lock service

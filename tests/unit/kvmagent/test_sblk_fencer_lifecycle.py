@@ -36,17 +36,18 @@ def fixture_plugin(no_way=True, network_ok=True, next_generation=1):
                  firevg=lambda vg: checker.fired_vgs.update({vg: 1000}))
     plugin = NS(sblk_health_checker=checker, fencer_workers={
         'vg': {'generation': next_generation, 'expected': {'vg'}, 'alive': {'vg'}}},
-        fencer_lock=threading.RLock(), fencer_fire_timestamp={}, storage_status={},
+        fencer_lock=threading.RLock(), fencer_fire_timestamp={}, storage_status={}, sblk_surviving_vms={},
         STORAGE_CONNECTED='Connected', STORAGE_DISCONNECTED='Disconnected')
     env = {'logger': logger, 'time': NS(time=lambda: 1000),
            'thread': NS(AsyncThread=lambda fn: fn),
            'traceback': NS(format_exc=lambda: 'unexpected traceback'),
-           'lvm': NS(get_running_vm_root_volume_on_vg=lambda vg: [NS(uuid='vm', volumes=[])],
+           'lvm': NS(get_running_vm_root_volume_on_vg=lambda vg: [NS(uuid='vm', pid='1', volumes=[])],
                      remove_partial_lv_dm=lambda vg: None, check_vg_status=lambda *args: (True, '')),
            'shell': NS(run=lambda cmd: events.append(('pause', cmd))),
-           'linux': NS(), 'last_multipath_run': 1000,
+           'linux': NS(read_file=lambda path: None), 'last_multipath_run': 1000,
            'signal_sharedblock_vms': lambda vms, strategy: (events.append(('kill', strategy)) or ['vm'], vms),
            'clean_network_config': lambda uuids: None}
+    load_methods(('_get_pid_start_ticks', 'split_surviving_vms'), env)
     names = ('do_heartbeat_on_sharedblock', 'mark_fencer_dead', 'mark_fencer_alive',
              '_mark_fencer_alive_locked', 'get_alive_fencer_ps_uuids')
     load_methods(names, env)
@@ -54,6 +55,7 @@ def fixture_plugin(no_way=True, network_ok=True, next_generation=1):
         setattr(plugin, name, lambda *args, _name=name: env[_name](plugin, *args))
     plugin.report_storage_status = lambda *args, **kwargs: events.append(('storage', args))
     plugin.report_self_fencer_triggered = lambda *args: events.append(('fenced', args))
+    plugin.report_vms_survived_fencer = lambda *args: events.append(('survived', args))
 
     def notify(vgs):
         events.append(('notify-ready', plugin.get_alive_fencer_ps_uuids()))
@@ -160,9 +162,107 @@ def test_recovery_during_vm_lookup_invalidates_pending_pause():
     def running_vms(vg):
         plugin.sblk_health_checker.write_fencer_heartbeat = lambda: {'vg': NS(no_way=False, failed=False)}
         env['do_heartbeat_on_sharedblock'](plugin, None)
-        return [NS(uuid='vm', volumes=[])]
+        return [NS(uuid='vm', pid='1', volumes=[])]
 
     env['lvm'].get_running_vm_root_volume_on_vg = running_vms
     env['do_heartbeat_on_sharedblock'](plugin, None)
     assert not any(event[0] == 'pause' for event in events)
     assert not plugin.sblk_health_checker.fired_vgs
+
+
+def proc_stat(start_ticks):
+    # Field 22 is the start time. The process name may itself contain spaces and brackets.
+    return '4242 (qemu (vm) x) Z ' + ' '.join(['0'] * 18 + [start_ticks, '0'])
+
+
+def surviving_vm_plugin():
+    """A VM that ignores SIGKILL and that later rounds can no longer find by uuid."""
+    plugin, env, events = fixture_plugin(no_way=False)
+    vm = NS(uuid='stuck', pid='4242', volumes=[])
+    state = NS(stat=proc_stat('777'), now=1000)
+    env['time'] = NS(time=lambda: state.now)
+    env['linux'].read_file = lambda path: state.stat if path == '/proc/4242/stat' else None
+    env['lvm'].get_running_vm_root_volume_on_vg = lambda vg: [vm]
+    env['lvm'].check_vg_status = lambda *args: (False, 'vg failed')
+    env['lvm'].drop_vg_lock = lambda vg: events.append(('drop-lock', vg))
+    env['lvm'].remove_device_map_for_vg_except = lambda *args: None
+    plugin.sblk_health_checker.get_record_vm_device_map = lambda vg: None
+    rounds = [([], [vm])]
+    env['signal_sharedblock_vms'] = lambda vms, strategy: rounds.pop(0) if rounds else ([], [])
+    env['clean_network_config'] = lambda uuids: events.append(('clean-network', uuids))
+
+    def heartbeat():
+        env['do_heartbeat_on_sharedblock'](plugin, None)
+        state.now += 60
+        abnormal = [event for event in events if 'unexpected traceback' in str(event)]
+        assert not abnormal, abnormal
+
+    return plugin, state, events, heartbeat
+
+
+def test_surviving_vm_keeps_fence_incomplete():
+    plugin, state, events, heartbeat = surviving_vm_plugin()
+    heartbeat()
+    heartbeat()
+    assert not plugin.sblk_health_checker.fired_vgs
+    assert not any(event[0] in ('fenced', 'drop-lock', 'clean-network') for event in events)
+    assert events.count(('survived', ('vg', ['stuck']))) == 2
+
+
+@pytest.mark.parametrize('stat', [None, proc_stat('999')], ids=['exited', 'pid-reused'])
+def test_fence_completes_once_surviving_vm_is_gone(stat):
+    plugin, state, events, heartbeat = surviving_vm_plugin()
+    heartbeat()
+    state.stat = stat
+    heartbeat()
+    assert plugin.sblk_health_checker.fired_vgs
+    assert ('fenced', (['vg'], 'stuck')) in events
+    assert ('clean-network', ['stuck']) in events
+    assert ('drop-lock', 'vg') in events
+
+
+def test_recovery_forgets_surviving_vm_and_retry_delay():
+    plugin, state, events, heartbeat = surviving_vm_plugin()
+    heartbeat()
+    assert [(vm.uuid, ticks) for vm, ticks in plugin.sblk_surviving_vms['vg']] == [('stuck', '777')]
+    assert plugin.fencer_fire_timestamp
+    plugin.sblk_health_checker.write_fencer_heartbeat = lambda: {'vg': NS(no_way=False, failed=False)}
+    heartbeat()
+    assert not plugin.sblk_surviving_vms
+    assert not plugin.fencer_fire_timestamp
+    assert not any(event[0] in ('fenced', 'clean-network') for event in events)
+
+
+def test_pid_reused_while_the_signal_is_sent_is_not_a_surviving_vm():
+    vm = NS(uuid='stuck', pid='4242', volumes=[])
+    env = load_methods(('_get_pid_start_ticks', 'split_surviving_vms'),
+                       {'linux': NS(read_file=lambda path: proc_stat('999'))})
+    surviving, _ = env['split_surviving_vms']([], [vm], [], {'stuck': '777'})
+    assert surviving == [(vm, '777')]
+    # the next round compares the pid with the process that was signaled
+    assert env['split_surviving_vms'](surviving, [], [], {}) == ([], [vm])
+
+
+@pytest.mark.parametrize('pid', [None, '', ' '])
+def test_vm_without_pid_does_not_abort_the_fence(pid):
+    # /proc//stat is the same file as /proc/stat and has another format
+    env = load_methods(('_get_pid_start_ticks',), {'linux': NS(read_file=lambda path: 'cpu  1 2 3')})
+    assert env['_get_pid_start_ticks'](pid) is None
+
+
+@pytest.mark.parametrize('config,sent', [({'url': 'http://mn', 'host': 'host-uuid'}, 1), ({'url': None, 'host': 'host-uuid'}, 0)])
+def test_surviving_vms_are_reported_to_the_management_node(config, sent):
+    posts = []
+    env = load_methods(('report_vms_survived_fencer',), {
+        'kvmagent': NS(SEND_COMMAND_URL='url', HOST_UUID='host'), 'logger': NS(warn=lambda *args: None),
+        'thread': NS(AsyncThread=lambda fn: fn), 'http': NS(json_dump_post=lambda *args: posts.append(args))})
+    env['report_vms_survived_fencer'](NS(config=config), 'vg', ['stuck'])
+    assert posts == [('http://mn', {'hostUuid': 'host-uuid', 'primaryStorageUuid': 'vg', 'vmUuids': ['stuck']},
+                      {'commandpath': '/ha/events/vm-survived-fencer'})] * sent
+
+
+@pytest.mark.parametrize('name', ['report_vms_survived_fencer', 'report_self_fencer_triggered'])
+def test_reports_do_not_block_the_fencer(name):
+    started = []
+    load_methods((name,), {'thread': NS(AsyncThread=lambda fn: started.append(fn.__name__) or fn)})
+    assert started == [name]

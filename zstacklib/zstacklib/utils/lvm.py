@@ -33,6 +33,7 @@ LV_RESERVED_SIZE = 1024*1024*4
 LVM_CONFIG_PATH = "/etc/lvm"
 LVM_CONFIG_FILE = '/etc/lvm/lvm.conf'
 LVM_LOCAL_CONFIG_FILE = '/etc/lvm/lvmlocal.conf'
+BLOCK_VG_SCRIPT = '/usr/local/zstack/block-vg-on-lease-loss.sh'
 LVM_CONFIG_TMP_FILE = '/etc/lvm/lvm.conf.tmp'
 SANLOCK_CONFIG_FILE_PATH = "/etc/sanlock/sanlock.conf"
 DEB_SANLOCK_CONFIG_FILE_PATH = "/etc/default/sanlock"
@@ -1738,6 +1739,61 @@ def _need_retry_active_lv(arg, exception):
         logger.warn("stop waiting lv[path:%s] lock owner: %s" % (path, e))
         return False
 
+def get_other_exclusive_owner(path):
+    # type: (str) -> str
+    """Return the id of another host that owns the volume lease exclusively, or None.
+
+    None also covers "cannot tell": callers act only on a proof that the volume was taken over.
+    """
+    try:
+        lv_attr = get_lv_attr(path, "lv_uuid", "lv_lockargs")
+        vg_uuid = get_vg_uuid(path)
+        _, local_host_id, lvmlock_path = get_lockspace(vg_uuid).split(":")[:3]
+        lease_size = sanlock.sector_size_to_align_size(sanlock.get_sector_size(vg_uuid))
+        lock_offset = int(lv_attr.get("lv_lockargs").rsplit(":", 1)[-1])
+        r, o, e = sanlock.direct_dump_resource(lvmlock_path, lock_offset, size=lease_size)
+        if r != 0:
+            raise Exception(e)
+        resource = sanlock.Resource(o, local_host_id, align_size=lease_size)
+        if resource.resource_name != lv_attr.get("lv_uuid"):
+            raise Exception("unexpected resource %s" % resource.resource_name)
+    except Exception as e:
+        logger.warn("cannot read the lease owner of lv[path:%s]: %s" % (path, e))
+        return None
+
+    if resource.lock_type != 'ex' or resource.owners[0] == str(int(local_host_id)):
+        return None
+    return resource.owners[0]
+
+
+def is_lease_lost(vg_uuid):
+    # type: (str) -> bool
+    """sanlock still lists a lockspace whose lease has expired while processes that use it are running."""
+    record = sanlock.SanlockClientStatusParser().get_lockspace_record(vg_uuid)
+    return record is None or record.is_space_dead()
+
+
+def stop_vms_that_lost_volumes(vg_uuid):
+    # type: (str) -> list[str]
+    """Stop VMs of this host whose volumes were taken over by another host while it had no valid lease."""
+    stopped = []
+    for vm in get_running_vms_using_vg(vg_uuid):
+        if not vm.pid:
+            continue
+        for volume in vm.volumes:
+            if not volume.startswith("/dev/%s/" % vg_uuid):
+                continue
+            owner = get_other_exclusive_owner(volume)
+            if owner is None:
+                continue
+            logger.warn("volume %s of vm[uuid:%s, pid:%s] is owned by host[hostId:%s] now, stop the stale vm" %
+                        (volume, vm.uuid, vm.pid, owner))
+            linux.kill_process(vm.pid, is_exception=False, is_graceful=False)
+            stopped.append(vm.uuid)
+            break
+    return stopped
+
+
 @linux.retry_with_check(handler=_need_retry_active_lv)
 def active_lv_with_check(path, shared=False):
     active_lv(path, shared)
@@ -2742,6 +2798,11 @@ def is_bad_vm_root_volume(vm_root_volume):
 @bash.in_bash
 def get_running_vm_root_volume_on_vg(vgUuid):
     # type: (str) -> list[VmStruct]
+    return [vm for vm in get_running_vms_using_vg(vgUuid) if vm.root_volume.startswith("/dev/" + vgUuid)]
+
+
+def get_running_vms_using_vg(vgUuid):
+    # type: (str) -> list[VmStruct]
     vms = []
     for file_name in linux.listdir(LIVE_LIBVIRT_XML_DIR):
         xs = file_name.split(".")
@@ -2760,8 +2821,7 @@ def get_running_vm_root_volume_on_vg(vgUuid):
             logger.warn("found strange vm[pid: %s, uuid: %s], can not find boot volume" % (vm.pid, vm.uuid))
             continue
 
-        if vm.root_volume.startswith("/dev/" + vgUuid):
-            vms.append(vm)
+        vms.append(vm)
     return vms
 
 
@@ -3088,7 +3148,38 @@ def get_retry_times_for_checking_vg_lockspace():
         return 15
 
 
-def config_lvm(host_id, all_disk_paths, vg_uuid, host_uuid, default_sanlock_lv_size, host_os_type, enable_lvmetad):
+def config_block_vg_on_lease_loss(enabled):
+    # type: (bool) -> str
+    """Return the command that lvmlockctl runs when the lease of a VG cannot be renewed.
+
+    It replaces all volumes of the VG by an error target. A VM process that survives SIGKILL can then
+    not write any more when the storage returns, although another host may own its volumes by that time.
+    """
+    if not enabled:
+        return '""'
+
+    linux.write_file(BLOCK_VG_SCRIPT, """#!/bin/bash
+# $1: VG name. Must not access the storage, which is not available at this point.
+# lvmlockctl drops the lock of the VG if this succeeds, so report any volume that is not blocked.
+vg=${1//-/--}
+failed=0
+maps=$(dmsetup ls) || exit 1
+for lv in $(echo "$maps" | awk '{print $1}' | grep "^${vg}-" | grep -v "^${vg}-lvmlock$"); do
+    timeout -s SIGKILL 10 dmsetup wipe_table --noflush --nolockfs "$lv" || failed=1
+    logger -t zstack-block-vg "block $lv after the lease of $1 was lost, failed: $failed"
+done
+exit $failed
+""", create_if_not_exist=True)
+    os.chmod(BLOCK_VG_SCRIPT, 0o755)
+    return '"%s"' % BLOCK_VG_SCRIPT
+
+
+def config_lvm(host_id, all_disk_paths, vg_uuid, host_uuid, default_sanlock_lv_size, host_os_type, enable_lvmetad,
+               watchdog_fire_timeout=None, block_vg_on_lease_loss=False):
+    # watchdog_fire_timeout: seconds that the other hosts wait after a lease of this lockspace has expired
+    # before they take it over. Every host must use a value that is long enough for the watchdog of every
+    # other host to fire, so roll it out to all hosts before enabling a watchdog on any of them.
+    # sanlock reads it only when it starts: a host that is already running keeps the old value until then.
     backup_lvm_config()
     config = get_lvm_default_config()
     lvmlockd_lock_retries = 6
@@ -3102,6 +3193,7 @@ def config_lvm(host_id, all_disk_paths, vg_uuid, host_uuid, default_sanlock_lv_s
         "reserved_stack": 256,
         "reserved_memory": 131072,
         "use_devicesfile": 0,
+        "lvmlockctl_kill_command": config_block_vg_on_lease_loss(block_vg_on_lease_loss),
         "use_lvmetad": 1 if enable_lvmetad else 0
     })
 
@@ -3130,7 +3222,7 @@ def config_lvm(host_id, all_disk_paths, vg_uuid, host_uuid, default_sanlock_lv_s
     modify_sanlock_config("debug_renew", 1)
     modify_sanlock_config("use_watchdog", 0)
     modify_sanlock_config("max_sectors_kb", "ignore")
-    modify_sanlock_config("watchdog_fire_timeout", 1)
+    modify_sanlock_config("watchdog_fire_timeout", max(1, int(watchdog_fire_timeout or 1)))
     modify_sanlock_config("kill_grace_seconds", 40)
     modify_sanlock_config("zstack_vglock_timeout", 0)
     modify_sanlock_config("use_zstack_vglock_timeout", 0)
