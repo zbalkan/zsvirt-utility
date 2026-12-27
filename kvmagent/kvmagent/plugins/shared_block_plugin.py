@@ -746,7 +746,7 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
             allDiskPaths.add("/dev/vd*")
 
         lvm.config_lvm(cmd.hostId, allDiskPaths, cmd.vgUuid, cmd.hostUuid, DEFAULT_SANLOCK_LV_SIZE,
-                       kvmagent.get_host_os_type(), cmd.enableLvmetad)
+                       kvmagent.get_host_os_type(), cmd.enableLvmetad, cmd.blockVolumesOnLeaseLoss is True)
 
         lvm.start_lock_service(cmd.ioTimeout)
         logger.debug("find/create vg %s lock..." % cmd.vgUuid)
@@ -2214,7 +2214,7 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
         # Step 2: configure LVM
         logger.info("takeover[2/7] begin LVM config: vgUuid=%s" % cmd.vgUuid)
         lvm.config_lvm(cmd.hostId, allDiskPaths, cmd.vgUuid, cmd.hostUuid, DEFAULT_SANLOCK_LV_SIZE,
-                       kvmagent.get_host_os_type(), cmd.enableLvmetad)
+                       kvmagent.get_host_os_type(), cmd.enableLvmetad, cmd.blockVolumesOnLeaseLoss is True)
         logger.info("takeover[2/7] done LVM config: vgUuid=%s" % cmd.vgUuid)
 
         # Step 3: start lock service

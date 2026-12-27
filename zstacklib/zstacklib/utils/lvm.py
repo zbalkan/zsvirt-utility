@@ -33,6 +33,7 @@ LV_RESERVED_SIZE = 1024*1024*4
 LVM_CONFIG_PATH = "/etc/lvm"
 LVM_CONFIG_FILE = '/etc/lvm/lvm.conf'
 LVM_LOCAL_CONFIG_FILE = '/etc/lvm/lvmlocal.conf'
+BLOCK_VG_SCRIPT = '/usr/local/zstack/block-vg-on-lease-loss.sh'
 LVM_CONFIG_TMP_FILE = '/etc/lvm/lvm.conf.tmp'
 SANLOCK_CONFIG_FILE_PATH = "/etc/sanlock/sanlock.conf"
 DEB_SANLOCK_CONFIG_FILE_PATH = "/etc/default/sanlock"
@@ -3088,7 +3089,34 @@ def get_retry_times_for_checking_vg_lockspace():
         return 15
 
 
-def config_lvm(host_id, all_disk_paths, vg_uuid, host_uuid, default_sanlock_lv_size, host_os_type, enable_lvmetad):
+def config_block_vg_on_lease_loss(enabled):
+    # type: (bool) -> str
+    """Return the command that lvmlockctl runs when the lease of a VG cannot be renewed.
+
+    It replaces all volumes of the VG by an error target. A VM process that survives SIGKILL can then
+    not write any more when the storage returns, although another host may own its volumes by that time.
+    """
+    if not enabled:
+        return '""'
+
+    linux.write_file(BLOCK_VG_SCRIPT, """#!/bin/bash
+# $1: VG name. Must not access the storage, which is not available at this point.
+# lvmlockctl drops the lock of the VG if this succeeds, so report any volume that is not blocked.
+vg=${1//-/--}
+failed=0
+maps=$(dmsetup ls) || exit 1
+for lv in $(echo "$maps" | awk '{print $1}' | grep "^${vg}-" | grep -v "^${vg}-lvmlock$"); do
+    timeout -s SIGKILL 10 dmsetup wipe_table --noflush --nolockfs "$lv" || failed=1
+    logger -t zstack-block-vg "block $lv after the lease of $1 was lost, failed: $failed"
+done
+exit $failed
+""", create_if_not_exist=True)
+    os.chmod(BLOCK_VG_SCRIPT, 0o755)
+    return '"%s"' % BLOCK_VG_SCRIPT
+
+
+def config_lvm(host_id, all_disk_paths, vg_uuid, host_uuid, default_sanlock_lv_size, host_os_type, enable_lvmetad,
+               block_vg_on_lease_loss=False):
     backup_lvm_config()
     config = get_lvm_default_config()
     lvmlockd_lock_retries = 6
@@ -3102,6 +3130,7 @@ def config_lvm(host_id, all_disk_paths, vg_uuid, host_uuid, default_sanlock_lv_s
         "reserved_stack": 256,
         "reserved_memory": 131072,
         "use_devicesfile": 0,
+        "lvmlockctl_kill_command": config_block_vg_on_lease_loss(block_vg_on_lease_loss),
         "use_lvmetad": 1 if enable_lvmetad else 0
     })
 
