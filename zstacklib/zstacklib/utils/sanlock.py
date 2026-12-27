@@ -671,6 +671,24 @@ def calc_host_dead_seconds(io_timeout):
     return 8 * int(io_timeout) + get_watchdog_fire_timeout()
 
 @bash.in_bash
+def get_running_watchdog_fire_timeout():
+    """Report the daemon's effective timeout, or None when it cannot be established."""
+    try:
+        r, output = bash.bash_ro("timeout 10 sanlock client status -D")
+        if r != 0:
+            return None
+        values = [line.split("=", 1)[1].strip() for line in output.splitlines()
+                  if "=" in line and line.split("=", 1)[0].strip() == "watchdog_fire_timeout"]
+        if len(values) != 1 or not values[0].isdigit():
+            return None
+        timeout = int(values[0])
+        return timeout if timeout > 0 else None
+    except Exception as e:
+        logger.warn("cannot determine running watchdog fire timeout: %s" % e)
+        return None
+
+
+@bash.in_bash
 def get_watchdog_fire_timeout():
     r, o = bash.bash_ro("sanlock client status -D | grep watchdog_fire_timeout")
     if r == 0:
