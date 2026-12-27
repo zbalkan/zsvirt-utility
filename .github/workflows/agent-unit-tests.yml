@@ -1,0 +1,30 @@
+# Only for the fork. Runs the agent unit tests that need no virtualization host.
+name: Agent unit tests
+
+on:
+  push:
+    branches: ["testing", "ci/**"]
+  pull_request:
+    branches: ["testing"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["2.7", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run in a Python ${{ matrix.python }} container
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e PYTHONDONTWRITEBYTECODE=1 \
+            python:${{ matrix.python }} bash .github/workflows/agent-unit-tests.sh
