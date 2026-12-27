@@ -1703,6 +1703,34 @@ def signal_sharedblock_vms(vms, strategy, timeout=5):
     return killed_vm_uuids, vms_to_clean
 
 
+# Raw ticks are stable, unlike linux.get_process_start_time(), which depends on the wall clock.
+def _get_pid_start_ticks(pid):
+    pid = str(pid or '').strip()
+    if not pid:
+        return None
+    stat = linux.read_file('/proc/%s/stat' % pid)
+    return stat.rsplit(')', 1)[1].split()[19] if stat else None
+
+
+# A process stuck in storage I/O outlives SIGKILL with an empty cmdline, so later rounds
+# cannot find it by uuid. Follow the pid instead; its start time rules out a reused pid.
+def split_surviving_vms(tracked, signaled_vms, killed_vm_uuids, start_ticks_by_uuid):
+    # type: (list[tuple[object, str]], list[object], list[str], dict[str, str]) -> tuple[list[tuple[object, str]], list[object]]
+    signaled_uuids = set(vm.uuid for vm in signaled_vms)
+    surviving = [(vm, start_ticks_by_uuid.get(vm.uuid))
+                 for vm in signaled_vms if vm.uuid not in killed_vm_uuids]
+    exited = []
+    for vm, start_ticks in tracked:
+        if vm.uuid in signaled_uuids:
+            continue
+        ticks = _get_pid_start_ticks(vm.pid)
+        if ticks is not None and ticks == start_ticks:
+            surviving.append((vm, start_ticks))
+        else:
+            exited.append(vm)
+    return surviving, exited
+
+
 def kill_vm_by_xml(fencer_name, strategy, mountPath, isFlushbufs = True):
     vm_pids_dict, on_storage_vm_uuids = get_runnning_vm_root_volume_on_ps(strategy, mountPath, isFlushbufs)
     vms_killed = kill_vm_use_pid(vm_pids_dict, fencer_name)
@@ -1986,6 +2014,7 @@ class HaPlugin(kvmagent.KvmAgent):
         self.storage_status = {}  # type: dict[str, float]
         self.fencer_lock = threading.RLock()
         self.sblk_health_checker = SblkHealthChecker()
+        self.sblk_surviving_vms = {}  # type: dict[str, list[tuple[object, str]]]
         self.sblk_fencer_running = False
         self.abstract_ha_fencer_checker = {}
         self.vpc_uuids = []
@@ -2404,7 +2433,14 @@ class HaPlugin(kvmagent.KvmAgent):
             cmd = self.sblk_health_checker.get_vg_fencer_cmd(vg)
 
             vms = lvm.get_running_vm_root_volume_on_vg(vg)
+            # read before the signal, so that a pid reused afterwards is not taken for the vm
+            start_ticks_by_uuid = dict((vm.uuid, _get_pid_start_ticks(vm.pid)) for vm in vms)
             killed_vm_uuids, vms_to_clean = signal_sharedblock_vms(vms, cmd.strategy)
+            surviving, exited = split_surviving_vms(
+                self.sblk_surviving_vms.get(vg, []), vms_to_clean, killed_vm_uuids, start_ticks_by_uuid)
+            self.sblk_surviving_vms[vg] = surviving
+            vms_to_clean = vms_to_clean + exited
+            killed_vm_uuids = killed_vm_uuids + [vm.uuid for vm in exited]
 
             for vm in vms_to_clean:
                 for volume in vm.volumes:
@@ -2422,6 +2458,11 @@ class HaPlugin(kvmagent.KvmAgent):
             if len(killed_vm_uuids) != 0:
                 self.report_self_fencer_triggered([vg], ','.join(killed_vm_uuids))
                 clean_network_config(killed_vm_uuids)
+
+            if surviving:
+                logger.warn("sharedblock fencer for vg %s is incomplete, vms %s are still running, will retry" %
+                            (vg, [vm.uuid for vm, _ in surviving]))
+                return False
 
             lvm.remove_partial_lv_dm(vg)
 
@@ -2478,6 +2519,9 @@ class HaPlugin(kvmagent.KvmAgent):
                         self.mark_fencer_alive(vg, vg, generation)
                 if res.failed is True or res.no_way:
                     failed_vgs[vg] = res
+                elif self.sblk_surviving_vms.pop(vg, None):
+                    # An incomplete fence never enters fired_vgs, so clear its retry delay here.
+                    self.fencer_fire_timestamp.pop(vg, None)
 
             no_fenced_vgs = {}
             if len(failed_vgs) != 0:
