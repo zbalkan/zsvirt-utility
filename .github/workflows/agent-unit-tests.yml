@@ -3,9 +3,7 @@ name: Agent unit tests
 
 on:
   push:
-    branches: ["ci/combined-agent-followups"]
-  pull_request:
-    branches: ["testing"]
+    branches: ["ci/storage-evidence-followups"]
 
 permissions:
   contents: read
