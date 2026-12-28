@@ -179,6 +179,9 @@ class WatchdogRuntimeStatusTest(unittest.TestCase):
             (0, '', None),
             (0, 'watchdog_fire_timeout=unknown', None),
             (0, 'watchdog_fire_timeout=0', None),
+            (0, 'watchdog_fire_timeout=-1', None),
+            (0, 'watchdog_fire_timeout=60\nwatchdog_fire_timeout=60', None),
+            (0, 'other_setting=1\r\n watchdog_fire_timeout = 60\r\n', 60),
             (0, 'watchdog_fire_timeout=1\nwatchdog_fire_timeout=60', None),
             (1, 'watchdog_fire_timeout=60', None),
         ]:
