@@ -268,6 +268,20 @@ class RecoveryHelpersTest(unittest.TestCase):
         self.assertEqual(['data', 'root', 'unmarked'], [vm.uuid for vm in self.lvm['get_running_vms_using_vg']('vg')])
         self.assertEqual(['root'], [vm.uuid for vm in self.lvm['get_running_vm_root_volume_on_vg']('vg')])
 
+    def test_vg_membership_is_independent_of_disk_order(self):
+        data = '<disk><source dev="/dev/vg/data"/></disk>'
+        root = '<disk><source dev="/dev/other/root"/><boot order="1"/></disk>'
+        second = '<disk><source dev="/dev/vg/second"/></disk>'
+        xml = '<domstatus><domain><devices>%s</devices></domain></domstatus>'
+        files = {'first.xml': xml % (data + root + second),
+                 'last.xml': xml % (root + second + data)}
+        self.lvm.update(LIVE_LIBVIRT_XML_DIR='/run', os=os, etree=etree)
+        self.linux.listdir = Mock(return_value=sorted(files))
+        self.linux.read_file = lambda path: files[path.split('/')[-1]]
+        self.linux.get_vm_pid = Mock(return_value='1')
+        self.assertEqual(['first', 'last'],
+                         [vm.uuid for vm in self.lvm['get_running_vms_using_vg']('vg')])
+
     def test_lease_is_lost_if_the_lockspace_is_dead_or_missing(self):
         def lockspace(dead):
             return type('Record', (), dict(is_space_dead=lambda self: dead))()
