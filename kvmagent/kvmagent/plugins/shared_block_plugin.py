@@ -415,6 +415,7 @@ class CommitToImageStoreCmd(kvmagent.AgentCommand):
 class SharedBlockPlugin(kvmagent.KvmAgent):
 
     PING_PATH = "/sharedblock/ping"
+    WATCHDOG_TIMEOUT_PATH = "/sharedblock/watchdogtimeout"
     CONNECT_PATH = "/sharedblock/connect"
     DISCONNECT_PATH = "/sharedblock/disconnect"
     CREATE_VOLUME_FROM_CACHE_PATH = "/sharedblock/createrootvolume"
@@ -482,6 +483,7 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
     def start(self):
         http_server = kvmagent.get_http_server()
         http_server.register_async_uri(self.PING_PATH, self.ping)
+        http_server.register_async_uri(self.WATCHDOG_TIMEOUT_PATH, self.get_watchdog_timeout)
         http_server.register_async_uri(self.CONNECT_PATH, self.connect)
         http_server.register_async_uri(self.DISCONNECT_PATH, self.disconnect)
         http_server.register_async_uri(self.CREATE_VOLUME_FROM_CACHE_PATH, self.create_root_volume)
@@ -632,6 +634,12 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
             raise e
 
         return False
+
+    @kvmagent.replyerror
+    def get_watchdog_timeout(self, req):
+        rsp = AgentRsp()
+        rsp.runningWatchdogFireTimeout = sanlock.get_running_watchdog_fire_timeout()
+        return jsonobject.dumps(rsp)
 
     @kvmagent.replyerror
     def ping(self, req):
