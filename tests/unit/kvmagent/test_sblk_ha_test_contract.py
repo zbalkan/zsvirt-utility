@@ -137,3 +137,24 @@ def test_per_case_reset_removes_previous_outage_without_clearing_other_vgs(ha_ca
     assert checker.fired_vgs == {'other': 1}
     assert fire_counts == {'other': 2}
     assert failures == {'other': 3}
+
+
+def test_watchdog_probe_returns_fresh_read_only_evidence():
+    path = os.path.join(ROOT, 'kvmagent', 'kvmagent', 'plugins', 'shared_block_plugin.py')
+    tree = ast.parse(open(path, encoding='utf-8').read())
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+               and node.name == 'SharedBlockPlugin')
+    method = next(node for node in cls.body if isinstance(node, ast.FunctionDef)
+                  and node.name == 'get_watchdog_timeout')
+    daemon = mock.Mock()
+    daemon.get_running_watchdog_fire_timeout.side_effect = [60, None, 90]
+    namespace = dict(kvmagent=types.SimpleNamespace(replyerror=lambda f: f),
+                     AgentRsp=types.SimpleNamespace,
+                     sanlock=daemon,
+                     jsonobject=types.SimpleNamespace(dumps=lambda rsp: json.dumps(vars(rsp))))
+    module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
+    exec(compile(module, path, 'exec'), namespace)
+    probe = namespace['get_watchdog_timeout']
+    for expected in [60, None, 90]:
+        assert json.loads(probe(None, {}))['runningWatchdogFireTimeout'] == expected
+    assert daemon.mock_calls == [mock.call.get_running_watchdog_fire_timeout()] * 3
