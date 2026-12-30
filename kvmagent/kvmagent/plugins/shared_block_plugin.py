@@ -284,6 +284,7 @@ class CreateVolumeFromCacheRsp(AgentRsp):
 class TakeoverRsp(AgentRsp):
     def __init__(self):
         super(TakeoverRsp, self).__init__()
+        self.runningWatchdogFireTimeout = None
 
 
 class GetVgsInfoRsp(AgentRsp):
@@ -715,6 +716,8 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
     @lock.file_lock(LOCK_FILE)
     def do_connect(self, cmd):
         rsp = ConnectRsp()
+        if cmd.requireWatchdogTimeoutMatch is True:
+            sanlock.validate_requested_watchdog_fire_timeout(cmd.watchdogFireTimeout)
         diskPaths = set()
         disks = set()
         allDiskPaths = set()
@@ -751,6 +754,8 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
                        cmd.blockVolumesOnLeaseLoss is True)
 
         lvm.start_lock_service(cmd.ioTimeout)
+        if cmd.requireWatchdogTimeoutMatch is True:
+            sanlock.require_running_watchdog_fire_timeout(cmd.watchdogFireTimeout)
         logger.debug("find/create vg %s lock..." % cmd.vgUuid)
         rsp.isFirst = self.create_vg_if_not_found(cmd.vgUuid, disks, cmd.hostUuid, allDisks, cmd.forceWipe, cmd.isFirst)
 
@@ -809,7 +814,9 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
         rsp.hostId = lvm.get_running_host_id(cmd.vgUuid)
         rsp.vgLvmUuid = lvm.get_vg_lvm_uuid(cmd.vgUuid)
         rsp.hostUuid = cmd.hostUuid
-        rsp.runningWatchdogFireTimeout = sanlock.get_running_watchdog_fire_timeout()
+        rsp.runningWatchdogFireTimeout = (sanlock.require_running_watchdog_fire_timeout(cmd.watchdogFireTimeout)
+                                          if cmd.requireWatchdogTimeoutMatch is True
+                                          else sanlock.get_running_watchdog_fire_timeout())
         rsp.lunCapacities = lvm.get_lun_capacities_from_vg(cmd.vgUuid, self.vgs_path_and_wwid)
         return jsonobject.dumps(rsp)
 
@@ -2190,6 +2197,8 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
     @lock.file_lock(LOCK_FILE)
     def do_takeover(self, cmd):
         rsp = TakeoverRsp()
+        if cmd.requireWatchdogTimeoutMatch is True:
+            sanlock.validate_requested_watchdog_fire_timeout(cmd.watchdogFireTimeout)
         logger.info("takeover starts: vgUuid=%s, hostId=%s, hostUuid=%s, disks=%s"
                     % (cmd.vgUuid, cmd.hostId, cmd.hostUuid, cmd.sharedBlockUuids))
 
@@ -2228,6 +2237,8 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
         # Step 3: start lock service
         logger.info("takeover[3/7] begin lock service: vgUuid=%s" % cmd.vgUuid)
         lvm.start_lock_service(cmd.ioTimeout)
+        if cmd.requireWatchdogTimeoutMatch is True:
+            sanlock.require_running_watchdog_fire_timeout(cmd.watchdogFireTimeout)
         logger.info("takeover[3/7] done lock service: vgUuid=%s" % cmd.vgUuid)
 
         # Every takeover normalizes only the selected LUNs through clone import
@@ -2256,6 +2267,9 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
         new_tag = "%s::%s::%s::%s" % (INIT_TAG, cmd.hostUuid, time.time(), linux.get_hostname())
         lvm_takeover.update_imported_vg_tag(cmd.vgUuid, INIT_TAG, new_tag, diskPaths)
         logger.info("takeover[7/7] done init tag update: vgUuid=%s" % cmd.vgUuid)
+        rsp.runningWatchdogFireTimeout = (sanlock.require_running_watchdog_fire_timeout(cmd.watchdogFireTimeout)
+                                          if cmd.requireWatchdogTimeoutMatch is True
+                                          else sanlock.get_running_watchdog_fire_timeout())
         logger.info("takeover completed after importing copied VG: vgUuid=%s, disks=%s" %
                     (cmd.vgUuid, cmd.sharedBlockUuids))
 
