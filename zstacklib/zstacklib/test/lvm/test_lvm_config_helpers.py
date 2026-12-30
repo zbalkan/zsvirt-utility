@@ -1,6 +1,7 @@
 """Render the production SharedBlock LVM config without accessing a host."""
 import difflib
 import logging
+import numbers
 import os
 import re
 import shutil
@@ -169,8 +170,9 @@ class WatchdogRuntimeStatusTest(unittest.TestCase):
     def setUp(self):
         self.bash = Mock()
         self.bash.in_bash = identity
-        self.ns = load_definitions('sanlock.py', {'get_running_watchdog_fire_timeout'},
-                                   dict(bash=self.bash, logger=logging.getLogger(__name__)))
+        self.ns = load_definitions('sanlock.py', {'get_running_watchdog_fire_timeout', 'validate_requested_watchdog_fire_timeout',
+                                    'require_running_watchdog_fire_timeout'},
+                                   dict(bash=self.bash, numbers=numbers, logger=logging.getLogger(__name__)))
 
     def test_running_value_is_reported_only_when_unambiguous(self):
         for rc, output, expected in [
@@ -189,6 +191,23 @@ class WatchdogRuntimeStatusTest(unittest.TestCase):
             self.assertEqual(expected, self.ns['get_running_watchdog_fire_timeout']())
         self.bash.bash_ro.side_effect = RuntimeError('status unavailable')
         self.assertIsNone(self.ns['get_running_watchdog_fire_timeout']())
+
+
+    def test_require_fresh_matching_timeout(self):
+        require = self.ns['require_running_watchdog_fire_timeout']
+        self.bash.bash_ro.return_value = (0, 'watchdog_fire_timeout=60')
+        self.assertEqual(60, require(60))
+        for expected in [None, False, True, 0, -1, 301, '60', 60.0]:
+            with self.assertRaises(ValueError):
+                require(expected)
+        for rc, output in [(1, 'watchdog_fire_timeout=60'), (0, ''), (0, 'watchdog_fire_timeout=30'),
+                           (0, 'watchdog_fire_timeout=60\nwatchdog_fire_timeout=60')]:
+            self.bash.bash_ro.return_value = (rc, output)
+            with self.assertRaises(RuntimeError):
+                require(60)
+        for value in [1, 300]:
+            self.bash.bash_ro.return_value = (0, 'watchdog_fire_timeout=%s' % value)
+            self.assertEqual(value, require(value))
 
 
 class LvmlockdOptionalSyslogTest(unittest.TestCase):
