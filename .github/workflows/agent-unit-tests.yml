@@ -3,7 +3,7 @@ name: Agent unit tests
 
 on:
   push:
-    branches: ["testing", "ci/**"]
+    branches: ["ci/shared-block-runtime-readiness-v2"]
   pull_request:
     branches: ["testing"]
 
