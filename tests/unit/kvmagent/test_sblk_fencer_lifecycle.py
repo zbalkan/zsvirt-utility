@@ -1,5 +1,6 @@
 """Execute actual fencing/liveness methods with storage, network and VM effects isolated."""
 import ast
+import errno
 from pathlib import Path
 import threading
 from types import SimpleNamespace as NS
@@ -44,10 +45,11 @@ def fixture_plugin(no_way=True, network_ok=True, next_generation=1):
            'lvm': NS(get_running_vm_root_volume_on_vg=lambda vg: [NS(uuid='vm', pid='1', volumes=[])],
                      remove_partial_lv_dm=lambda vg: None, check_vg_status=lambda *args: (True, '')),
            'shell': NS(run=lambda cmd: events.append(('pause', cmd))),
+           'os': NS(stat=lambda path: None), 'errno': errno,
            'linux': NS(read_file=lambda path: None), 'last_multipath_run': 1000,
            'signal_sharedblock_vms': lambda vms, strategy: (events.append(('kill', strategy)) or ['vm'], vms),
            'clean_network_config': lambda uuids: None}
-    load_methods(('_get_pid_start_ticks', 'split_surviving_vms'), env)
+    load_methods(('_get_pid_start_ticks', '_pid_is_gone', 'split_surviving_vms'), env)
     names = ('do_heartbeat_on_sharedblock', 'mark_fencer_dead', 'mark_fencer_alive',
              '_mark_fencer_alive_locked', 'get_alive_fencer_ps_uuids')
     load_methods(names, env)
@@ -182,6 +184,11 @@ def surviving_vm_plugin():
     state = NS(stat=proc_stat('777'), now=1000)
     env['time'] = NS(time=lambda: state.now)
     env['linux'].read_file = lambda path: state.stat if path == '/proc/4242/stat' else None
+
+    def stat_process(path):
+        if state.stat is None:
+            raise OSError(errno.ENOENT, 'simulated exit')
+    env['os'].stat = stat_process
     env['lvm'].get_running_vm_root_volume_on_vg = lambda vg: [vm]
     env['lvm'].check_vg_status = lambda *args: (False, 'vg failed')
     env['lvm'].drop_vg_lock = lambda vg: events.append(('drop-lock', vg))
@@ -235,8 +242,9 @@ def test_recovery_forgets_surviving_vm_and_retry_delay():
 
 def test_pid_reused_while_the_signal_is_sent_is_not_a_surviving_vm():
     vm = NS(uuid='stuck', pid='4242', volumes=[])
-    env = load_methods(('_get_pid_start_ticks', 'split_surviving_vms'),
-                       {'linux': NS(read_file=lambda path: proc_stat('999'))})
+    env = load_methods(('_get_pid_start_ticks', '_pid_is_gone', 'split_surviving_vms'),
+                       {'linux': NS(read_file=lambda path: proc_stat('999')),
+                        'os': NS(stat=lambda path: None), 'errno': errno})
     surviving, _ = env['split_surviving_vms']([], [vm], [], {'stuck': '777'})
     assert surviving == [(vm, '777')]
     # the next round compares the pid with the process that was signaled
@@ -266,3 +274,81 @@ def test_reports_do_not_block_the_fencer(name):
     started = []
     load_methods((name,), {'thread': NS(AsyncThread=lambda fn: started.append(fn.__name__) or fn)})
     assert started == [name]
+
+
+@pytest.mark.parametrize('outcome, rounds, expect_complete', [
+    ('exit', 1, True),
+    ('already-exited', 1, True),
+    ('still-running', 1, False),
+    ('identity-unavailable', 1, False),
+    ('signal-denied', 1, False),
+    ('start-time-unavailable', 2, False),
+])
+def test_force_fencer_completion_requires_confirmed_exit(outcome, rounds, expect_complete):
+    """Exercise the real signal selection and heartbeat with isolated effects."""
+    import errno
+    plugin, env, events = fixture_plugin(no_way=False)
+    vm = NS(uuid='vm', pid='4242', volumes=['/dev/vg/volume'])
+    state = NS(alive=True, now=1000, inventory=True)
+    env['lvm'].get_running_vm_root_volume_on_vg = lambda vg: [vm] if state.inventory else []
+    env['lvm'].check_vg_status = lambda *args: (False, 'simulated vg failure')
+    env['lvm'].drop_vg_lock = lambda vg: events.append(('drop-lock', vg))
+    env['lvm'].remove_device_map_for_vg_except = lambda *args: events.append(('remove-map',))
+    env['lvm'].deactive_lv = lambda *args: events.append(('deactivate',))
+    env['linux'].linux_lsof = lambda path: ['vm'] if state.alive else []
+    env['linux'].read_file = lambda path: proc_stat('777') if state.alive and outcome != 'start-time-unavailable' else None
+    plugin.sblk_health_checker.get_record_vm_device_map = lambda vg: None
+
+    def signal_process(pid, sig):
+        events.append(('signal', pid))
+        if outcome == 'signal-denied':
+            raise OSError(errno.EPERM, 'simulated denial')
+        if outcome == 'already-exited':
+            state.alive = False
+            raise OSError(errno.ESRCH, 'simulated exit')
+        if outcome == 'exit':
+            state.alive = False
+
+    def stat_process(path):
+        if not state.alive:
+            raise OSError(errno.ENOENT, 'simulated exit')
+
+    env.update(os=NS(kill=signal_process, stat=stat_process),
+               signal=NS(SIGKILL=9), errno=errno, host_storage_name='sharedblock',
+               _pid_cmdline_has_uuid=lambda *args: outcome != 'identity-unavailable',
+               time=NS(time=lambda: state.now, sleep=lambda seconds: setattr(state, 'now', state.now + seconds)))
+    load_methods(('signal_sharedblock_vms', 'not_exec_kill_vm'), env)
+    for _ in range(rounds):
+        env['do_heartbeat_on_sharedblock'](plugin, None)
+        assert not any('unexpected traceback' in str(event) or 'stopped abnormally' in str(event)
+                       for event in events), events
+        state.now += 60
+        state.inventory = False
+    assert bool(plugin.sblk_health_checker.fired_vgs) == expect_complete
+    assert any(event[0] == 'drop-lock' for event in events) == expect_complete
+
+
+@pytest.mark.parametrize('old_ticks, read_error, process_error, expect_exit', [
+    ('777', True, errno.ENOENT, True),
+    ('777', True, errno.EACCES, False),
+    (None, True, errno.ENOENT, True),
+    (None, True, None, False),
+    (None, False, None, False),
+])
+def test_tracked_vm_requires_positive_exit_evidence(old_ticks, read_error, process_error, expect_exit):
+    vm = NS(uuid='vm', pid='4242', volumes=[])
+
+    def read_stat(path):
+        if read_error:
+            raise IOError(errno.EACCES, 'simulated unreadable stat')
+        return proc_stat('777')
+
+    def stat_process(path):
+        if process_error is not None:
+            raise OSError(process_error, 'simulated proc error')
+
+    env = load_methods(('_get_pid_start_ticks', '_pid_is_gone', 'split_surviving_vms'),
+                       {'linux': NS(read_file=read_stat), 'os': NS(stat=stat_process), 'errno': errno})
+    survivors, exited = env['split_surviving_vms']([(vm, old_ticks)], [], [], {})
+    assert exited == ([vm] if expect_exit else [])
+    assert survivors == ([] if expect_exit else [(vm, old_ticks)])

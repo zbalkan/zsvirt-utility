@@ -1644,13 +1644,15 @@ def _pid_cmdline_has_uuid(pid, vm_uuid):
 # Signal every selected VM before waiting. One shared deadline, not a wait per VM.
 def signal_sharedblock_vms(vms, strategy, timeout=5):
     killed_vm_uuids = []
-    vms_to_clean = []
+    selected_vms = []
     waiting = []
     for vm in vms:
         try:
             if not_exec_kill_vm(strategy, vm.uuid, host_storage_name):
                 continue
 
+            # Track every selected VM, even if we cannot safely signal it.
+            selected_vms.append(vm)
             pid = '' if vm.pid is None else str(vm.pid).strip()
             if not pid or not _pid_cmdline_has_uuid(pid, vm.uuid):
                 logger.warn("skip vm[uuid:%s, pid:%s], pid cmdline does not contain uuid" % (vm.uuid, vm.pid))
@@ -1663,7 +1665,6 @@ def signal_sharedblock_vms(vms, strategy, timeout=5):
                     logger.warn(
                         'kill the vm[uuid:%s, pid:%s] because we lost connection to the storage.' % (vm.uuid, pid))
                     killed_vm_uuids.append(vm.uuid)
-                    vms_to_clean.append(vm)
                 else:
                     logger.warn(
                         'failed to signal the vm[uuid:%s, pid:%s] %s' % (vm.uuid, pid, e))
@@ -1674,9 +1675,10 @@ def signal_sharedblock_vms(vms, strategy, timeout=5):
                 continue
 
             logger.debug("kill -9 process[pid %s]" % pid)
-            vms_to_clean.append(vm)
             waiting.append((vm, pid))
         except Exception as e:
+            if vm not in selected_vms:
+                selected_vms.append(vm)
             logger.warn(
                 'failed to signal the vm[uuid:%s, pid:%s] %s\n%s' % (
                     getattr(vm, 'uuid', None), getattr(vm, 'pid', None), e, traceback.format_exc()))
@@ -1685,7 +1687,7 @@ def signal_sharedblock_vms(vms, strategy, timeout=5):
     while waiting:
         still_waiting = []
         for vm, pid in waiting:
-            if os.path.exists('/proc/%s' % pid):
+            if not _pid_is_gone(pid):
                 still_waiting.append((vm, pid))
             else:
                 logger.warn(
@@ -1700,34 +1702,48 @@ def signal_sharedblock_vms(vms, strategy, timeout=5):
         logger.warn(
             'failed to kill the vm[uuid:%s, pid:%s], process still exists after %s seconds' % (vm.uuid, pid, timeout))
 
-    return killed_vm_uuids, vms_to_clean
+    return killed_vm_uuids, selected_vms
+
+
+def _pid_is_gone(pid):
+    pid = str(pid or '').strip()
+    if not pid.isdigit() or int(pid) <= 0:
+        return False
+    try:
+        os.stat('/proc/%s' % pid)
+    except OSError as e:
+        return e.errno in (errno.ENOENT, errno.ESRCH)
+    return False
 
 
 # Raw ticks are stable, unlike linux.get_process_start_time(), which depends on the wall clock.
 def _get_pid_start_ticks(pid):
     pid = str(pid or '').strip()
-    if not pid:
+    if not pid.isdigit() or int(pid) <= 0:
         return None
-    stat = linux.read_file('/proc/%s/stat' % pid)
-    return stat.rsplit(')', 1)[1].split()[19] if stat else None
+    try:
+        stat = linux.read_file('/proc/%s/stat' % pid)
+        return stat.rsplit(')', 1)[1].split()[19] if stat else None
+    except (IOError, OSError, IndexError):
+        return None
 
 
 # A process stuck in storage I/O outlives SIGKILL with an empty cmdline, so later rounds
 # cannot find it by uuid. Follow the pid instead; its start time rules out a reused pid.
-def split_surviving_vms(tracked, signaled_vms, killed_vm_uuids, start_ticks_by_uuid):
+def split_surviving_vms(tracked, selected_vms, killed_vm_uuids, start_ticks_by_uuid):
     # type: (list[tuple[object, str]], list[object], list[str], dict[str, str]) -> tuple[list[tuple[object, str]], list[object]]
-    signaled_uuids = set(vm.uuid for vm in signaled_vms)
+    selected_uuids = set(vm.uuid for vm in selected_vms)
     surviving = [(vm, start_ticks_by_uuid.get(vm.uuid))
-                 for vm in signaled_vms if vm.uuid not in killed_vm_uuids]
+                 for vm in selected_vms if vm.uuid not in killed_vm_uuids]
     exited = []
     for vm, start_ticks in tracked:
-        if vm.uuid in signaled_uuids:
+        if vm.uuid in selected_uuids:
             continue
         ticks = _get_pid_start_ticks(vm.pid)
-        if ticks is not None and ticks == start_ticks:
-            surviving.append((vm, start_ticks))
-        else:
+        if (ticks is not None and start_ticks is not None and ticks != start_ticks) or _pid_is_gone(vm.pid):
             exited.append(vm)
+        else:
+            surviving.append((vm, start_ticks))
     return surviving, exited
 
 
@@ -2435,11 +2451,11 @@ class HaPlugin(kvmagent.KvmAgent):
             vms = lvm.get_running_vm_root_volume_on_vg(vg)
             # read before the signal, so that a pid reused afterwards is not taken for the vm
             start_ticks_by_uuid = dict((vm.uuid, _get_pid_start_ticks(vm.pid)) for vm in vms)
-            killed_vm_uuids, vms_to_clean = signal_sharedblock_vms(vms, cmd.strategy)
+            killed_vm_uuids, selected_vms = signal_sharedblock_vms(vms, cmd.strategy)
             surviving, exited = split_surviving_vms(
-                self.sblk_surviving_vms.get(vg, []), vms_to_clean, killed_vm_uuids, start_ticks_by_uuid)
+                self.sblk_surviving_vms.get(vg, []), selected_vms, killed_vm_uuids, start_ticks_by_uuid)
             self.sblk_surviving_vms[vg] = surviving
-            vms_to_clean = vms_to_clean + exited
+            vms_to_clean = [vm for vm in selected_vms if vm.uuid in killed_vm_uuids] + exited
             killed_vm_uuids = killed_vm_uuids + [vm.uuid for vm in exited]
 
             for vm in vms_to_clean:
