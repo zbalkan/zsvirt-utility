@@ -5,7 +5,7 @@ set -o pipefail
 
 # These need modules of a real host and fail on unchanged master as well.
 readonly SKIP="test_cbt_unexport.py test_imagestore_cbt.py test_vm_plugin_handlers.py test_zbs_storage_plugin.py"
-readonly CHANGED="kvmagent/kvmagent/plugins/ha_plugin.py kvmagent/kvmagent/plugins/shared_block_plugin.py
+readonly CHANGED="kvmagent/kvmagent/plugins/host_plugin.py kvmagent/kvmagent/plugins/ha_plugin.py kvmagent/kvmagent/plugins/shared_block_plugin.py
   kvmagent/kvmagent/plugins/vm_plugin.py zstacklib/zstacklib/utils/lvm.py zstacklib/zstacklib/utils/sanlock.py"
 
 # The agent is Python 2 code, but most of its tests need Python 3.
