@@ -13,6 +13,7 @@ import re
 import struct
 import threading
 import unittest
+import xml.etree.ElementTree as etree
 import weakref
 try:
     from unittest.mock import Mock
@@ -65,7 +66,8 @@ class RecoveryHelpersTest(unittest.TestCase):
         self.api.get_host_status = Mock()
         self.api.check_host_liveness = Mock()
         self.lvm = load_definitions('lvm.py', {
-            '_need_retry_active_lv', 'subcmd', 'list_lvs_expected_devices',
+            '_need_retry_active_lv', 'get_other_exclusive_owner', 'stop_vms_that_lost_volumes', 'is_lease_lost', 'get_running_vms_using_vg',
+            'get_running_vm_root_volume_on_vg', 'VmStruct', 'subcmd', 'list_lvs_expected_devices',
             'list_dm_actual_devices', 'find_mismatched_lvs', 'refresh_mismatched_lvs', 'LvmlockdStatus',
         }, dict(sanlock=self.api, bash=self.bash, linux=self.linux, re=re,
                 simplejson=json, errno=errno, logger=logging.getLogger(__name__),
@@ -224,6 +226,69 @@ class RecoveryHelpersTest(unittest.TestCase):
         self.assertFalse(self.retry())
         self.api.check_host_liveness.assert_not_called()
         self.api.direct_init_resource.assert_not_called()
+
+    def test_other_exclusive_owner_is_reported_only_if_proven(self):
+        owner = self.lvm['get_other_exclusive_owner']
+        self.resource(owner=37)
+        self.assertEqual('37', owner('/dev/vg/lv'))
+        self.resource(owner=36)
+        self.assertIsNone(owner('/dev/vg/lv'))
+        self.resource(timestamp=0)
+        self.assertIsNone(owner('/dev/vg/lv'))
+        self.resource(timestamp=0, shared=[36, 37])  # live migration
+        self.assertIsNone(owner('/dev/vg/lv'))
+        self.resource(owner=37, uuid='another-volume')
+        self.assertIsNone(owner('/dev/vg/lv'))
+        self.api.direct_dump_resource.return_value = (1, '', 'I/O error')
+        self.assertIsNone(owner('/dev/vg/lv'))
+
+    def test_only_vms_that_lost_a_volume_are_stopped(self):
+        def vm(uuid, *volumes):
+            return type('Vm', (), dict(uuid=uuid, pid=uuid[2:], volumes=list(volumes)))()
+        self.lvm['get_running_vms_using_vg'] = Mock(return_value=[
+            vm('vm1', '/dev/vg/mine'), vm('vm2', '/dev/vg/mine', '/dev/vg/taken'), vm('vm3', '/dev/other/taken'),
+            vm('vm', '/dev/vg/taken')])  # the last one has no process
+        self.lvm['get_other_exclusive_owner'] = lambda path: '37' if path.endswith('taken') else None
+        self.assertEqual(['vm2'], self.lvm['stop_vms_that_lost_volumes']('vg'))
+        self.linux.kill_process.assert_called_once_with('2', is_exception=False, is_graceful=False)
+
+    def test_vms_with_only_a_data_volume_on_the_vg_are_found(self):
+        disk = '<disk><source dev="/dev/%s/v"/>%s</disk>'
+        xml = '<domstatus><domain><devices>%s%s</devices></domain></domstatus>'
+        boot = '<boot order="1"/>'
+        files = {'data.xml': xml % (disk % ('other', boot), disk % ('vg', '')),
+                 'root.xml': xml % (disk % ('vg', boot), ''),
+                 'none.xml': xml % (disk % ('other', boot), ''),
+                 'prefix.xml': xml % (disk % ('vg-other', boot), ''),
+                 'unmarked.xml': xml % (disk % ('vg', ''), '')}
+        self.lvm.update(LIVE_LIBVIRT_XML_DIR='/run', os=os, etree=etree)
+        self.linux.listdir = Mock(return_value=sorted(files))
+        self.linux.read_file = lambda path: files[path.split('/')[-1]]
+        self.linux.get_vm_pid = Mock(return_value='1')
+        self.assertEqual(['data', 'root', 'unmarked'], [vm.uuid for vm in self.lvm['get_running_vms_using_vg']('vg')])
+        self.assertEqual(['root'], [vm.uuid for vm in self.lvm['get_running_vm_root_volume_on_vg']('vg')])
+
+    def test_vg_membership_is_independent_of_disk_order(self):
+        data = '<disk><source dev="/dev/vg/data"/></disk>'
+        root = '<disk><source dev="/dev/other/root"/><boot order="1"/></disk>'
+        second = '<disk><source dev="/dev/vg/second"/></disk>'
+        xml = '<domstatus><domain><devices>%s</devices></domain></domstatus>'
+        files = {'first.xml': xml % (data + root + second),
+                 'last.xml': xml % (root + second + data)}
+        self.lvm.update(LIVE_LIBVIRT_XML_DIR='/run', os=os, etree=etree)
+        self.linux.listdir = Mock(return_value=sorted(files))
+        self.linux.read_file = lambda path: files[path.split('/')[-1]]
+        self.linux.get_vm_pid = Mock(return_value='1')
+        self.assertEqual(['first', 'last'],
+                         [vm.uuid for vm in self.lvm['get_running_vms_using_vg']('vg')])
+
+    def test_lease_is_lost_if_the_lockspace_is_dead_or_missing(self):
+        def lockspace(dead):
+            return type('Record', (), dict(is_space_dead=lambda self: dead))()
+        for record, lost in [(None, True), (lockspace(True), True), (lockspace(False), False)]:
+            self.api.SanlockClientStatusParser = Mock()
+            self.api.SanlockClientStatusParser.return_value.get_lockspace_record.return_value = record
+            self.assertEqual(lost, self.lvm['is_lease_lost']('vg'))
 
     def test_failed_lease_read_fails_closed(self):
         self.api.direct_dump_resource.return_value = (1, '', 'I/O error')

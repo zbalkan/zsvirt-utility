@@ -137,3 +137,29 @@ def test_per_case_reset_removes_previous_outage_without_clearing_other_vgs(ha_ca
     assert checker.fired_vgs == {'other': 1}
     assert fire_counts == {'other': 2}
     assert failures == {'other': 3}
+
+
+def test_watchdog_probe_returns_fresh_read_only_evidence():
+    path = os.path.join(ROOT, 'kvmagent', 'kvmagent', 'plugins', 'shared_block_plugin.py')
+    import textwrap
+
+    # The plugin also contains Python 2-only syntax. Parse only the production
+    # method under test, not the unrelated legacy module.
+    source = open(path, encoding='utf-8').read()
+    marker = '    @kvmagent.replyerror\n    def get_watchdog_timeout(self, req):\n'
+    assert source.count(marker) == 1
+    assert 'http_server.register_async_uri(self.WATCHDOG_TIMEOUT_PATH, self.get_watchdog_timeout)' in source
+    body = source.split(marker, 1)[1].split('\n    @kvmagent.replyerror', 1)[0]
+    method = ast.parse(textwrap.dedent(marker + body)).body[0]
+    daemon = mock.Mock()
+    daemon.get_running_watchdog_fire_timeout.side_effect = [60, None, 90]
+    namespace = dict(kvmagent=types.SimpleNamespace(replyerror=lambda f: f),
+                     AgentRsp=types.SimpleNamespace,
+                     sanlock=daemon,
+                     jsonobject=types.SimpleNamespace(dumps=lambda rsp: json.dumps(vars(rsp))))
+    module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
+    exec(compile(module, path, 'exec'), namespace)
+    probe = namespace['get_watchdog_timeout']
+    for expected in [60, None, 90]:
+        assert json.loads(probe(None, {}))['runningWatchdogFireTimeout'] == expected
+    assert daemon.mock_calls == [mock.call.get_running_watchdog_fire_timeout()] * 3

@@ -130,6 +130,26 @@ def test_submillisecond_discovery_budget_never_disables_timeout():
     command.assert_called_once_with('timeout -k 5s 0.001s ipmitool mc info')
 
 
+@pytest.mark.parametrize('status, output, expected', [
+    (0, 'System GUID : 12345678-ABCD-1234-1234-123456789ABC', '12345678-abcd-1234-1234-123456789abc'),
+    (0, 'System GUID : 00000000-0000-0000-0000-000000000000', 'unknown'),
+    (0, 'System GUID : ffffffff-ffff-ffff-ffff-ffffffffffff', 'unknown'),
+    (0, 'System GUID : invalid', 'unknown'),
+    (0, '', 'unknown'),
+    (1, 'System GUID : 12345678-1234-1234-1234-123456789abc', 'unknown'),
+])
+def test_local_bmc_guid_is_reported_only_when_valid(status, output, expected):
+    command = MagicMock(side_effect=[
+        (0, 'Firmware Revision : 1.23', ''),
+        (0, 'IP Address : 192.0.2.10', ''),
+        (status, output, ''),
+    ])
+    namespace = host_namespace(lambda: 100, command)
+    response = SimpleNamespace()
+    namespace['_collect_ipmi_info'](None, response)
+    assert response.bmcGuid == expected
+
+
 def test_exhausted_metric_budget_does_not_start_command():
     command = MagicMock()
     namespace = collector_namespace(command, clock=lambda: 100)
@@ -169,7 +189,10 @@ if os.environ.get('IPMI_HANG') in ('all', sys.argv[1]):
     while True:
         time.sleep(0.01)
 elif sys.argv[1] == 'mc':
-    print('Firmware Revision : 1.23')
+    if sys.argv[2] == 'guid':
+        print('System GUID : 12345678-1234-1234-1234-123456789abc')
+    else:
+        print('Firmware Revision : 1.23')
     sys.exit(int(os.environ.get('IPMI_EXIT', '0')))
 elif sys.argv[1] == 'lan':
     if sys.argv[-1] != '2':
@@ -239,7 +262,7 @@ def test_pipeline_reports_timeout_and_terminates_descendants(hardware, monkeypat
 @pytest.mark.parametrize('hang, expected_calls, version, address', [
     ('all', ['mc info'], 'unknown', 'None'),
     ('lan', ['mc info', 'lan print 1'], '1.23', 'None'),
-    ('', ['mc info', 'lan print 1', 'lan print 2'], '1.23', '192.0.2.10'),
+    ('', ['mc info', 'lan print 1', 'lan print 2', 'mc guid'], '1.23', '192.0.2.10'),
 ])
 def test_discovery_stops_retries_on_timeout(hardware, monkeypatch, hang, expected_calls, version, address):
     monkeypatch.setenv('IPMI_HANG', hang)
@@ -250,6 +273,7 @@ def test_discovery_stops_retries_on_timeout(hardware, monkeypatch, hang, expecte
     assert time.monotonic() - started < 3
     assert (response.bmcVersion, response.ipmiAddress) == (version, address)
     assert (hardware.path / 'calls').read_text().splitlines() == expected_calls
+    assert response.bmcGuid == ('12345678-1234-1234-1234-123456789abc' if not hang else 'unknown')
 
 
 def test_normal_zsv_sensor_output_preserves_metrics(hardware, monkeypatch):

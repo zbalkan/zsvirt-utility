@@ -1,4 +1,5 @@
 import os.path
+import numbers
 import re
 import random
 import struct
@@ -669,6 +670,39 @@ def calc_id_renewal_fail_seconds(io_timeout):
 
 def calc_host_dead_seconds(io_timeout):
     return 8 * int(io_timeout) + get_watchdog_fire_timeout()
+
+@bash.in_bash
+def get_running_watchdog_fire_timeout():
+    """Report the daemon's effective timeout, or None when it cannot be established."""
+    try:
+        r, output = bash.bash_ro("timeout 10 sanlock client status -D")
+        if r != 0:
+            return None
+        values = [line.split("=", 1)[1].strip() for line in output.splitlines()
+                  if "=" in line and line.split("=", 1)[0].strip() == "watchdog_fire_timeout"]
+        if len(values) != 1 or not values[0].isdigit():
+            return None
+        timeout = int(values[0])
+        return timeout if timeout > 0 else None
+    except Exception as e:
+        logger.warn("cannot determine running watchdog fire timeout: %s" % e)
+        return None
+
+
+def validate_requested_watchdog_fire_timeout(expected):
+    if isinstance(expected, bool) or not isinstance(expected, numbers.Integral) or not 1 <= expected <= 300:
+        raise ValueError("requested watchdog timeout must be an integer between 1 and 300 seconds")
+
+
+def require_running_watchdog_fire_timeout(expected):
+    """Require fresh daemon evidence; never infer readiness from the configuration file."""
+    validate_requested_watchdog_fire_timeout(expected)
+    running = get_running_watchdog_fire_timeout()
+    if running != expected:
+        raise RuntimeError("running watchdog timeout %s does not match requested timeout %s"
+                           % (running if running is not None else "unknown", expected))
+    return running
+
 
 @bash.in_bash
 def get_watchdog_fire_timeout():

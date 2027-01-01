@@ -149,6 +149,7 @@ class HostFactResponse(kvmagent.AgentResponse):
         self.cpuCoresPerSocket = 0
         self.cpuThreadsPerCore = 0
         self.cpuFeatureMd5 = None
+        self.bmcGuid = 'unknown'
 
 class SetupMountablePrimaryStorageHeartbeatCmd(kvmagent.AgentCommand):
     def __init__(self):
@@ -3351,6 +3352,7 @@ done
         version = re.search(r'(?m)^\s*Firmware Revision\s*:\s*(\S+)', info) if ret == 0 else None
         rsp.bmcVersion = version.group(1) if version else 'unknown'
         rsp.ipmiAddress = 'None'
+        rsp.bmcGuid = 'unknown'
         if ret in (shell.TIMEOUT_EXIT_CODE, shell.SIGKILL_EXIT_CODE):
             return
 
@@ -3359,6 +3361,11 @@ done
             address = re.search(r'(?m)^\s*IP Address\s*:\s*(\S+)', out) if ret == 0 else None
             if address:
                 rsp.ipmiAddress = address.group(1)
+                ret, guid_output, _ = collect("mc guid")
+                if ret == 0:
+                    guids = re.findall(r'(?im)^[ \t]*System GUID[ \t]*:[ \t]*([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})[ \t]*\r?$', guid_output)
+                    if len(guids) == 1 and guids[0].replace('-', '').lower() not in ('0' * 32, 'f' * 32):
+                        rsp.bmcGuid = guids[0].lower()
                 break
             logger.debug("failed to get ipmi address from BMC lan channel [%s], because %s" % (channel, err))
             if ret in (shell.TIMEOUT_EXIT_CODE, shell.SIGKILL_EXIT_CODE):

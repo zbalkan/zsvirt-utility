@@ -9057,6 +9057,22 @@ class VmPlugin(kvmagent.KvmAgent):
             rsp.success = False
         return jsonobject.dumps(rsp)
 
+    @staticmethod
+    def _check_volumes_not_taken_over(vm):
+        # a paused vm does not notice that its host lost the storage lock in the meantime
+        for disk in vm.domain_xmlobject.devices.get_child_node_as_list('disk'):
+            path = VmPlugin.get_source_file_by_disk(disk)
+            if not path or not path.startswith('/dev/'):
+                continue
+            try:
+                owner = lvm.get_other_exclusive_owner(path, require_readable=True)
+            except Exception as e:
+                raise kvmagent.KvmError('cannot confirm ownership of volume[path:%s] of vm[uuid:%s]: %s; retry when storage is available'
+                                        % (path, vm.uuid, e))
+            if owner is not None:
+                raise kvmagent.KvmError('volume[path:%s] of vm[uuid:%s] is owned by another host[hostId:%s] now, the vm must not run here'
+                                        % (path, vm.uuid, owner))
+
     @kvmagent.replyerror
     def resume_vm(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
@@ -9064,6 +9080,7 @@ class VmPlugin(kvmagent.KvmAgent):
             self._record_operation(cmd.uuid, self.VM_OP_RESUME)
             rsp = ResumeVmResponse()
             vm = get_vm_by_uuid(cmd.uuid)
+            self._check_volumes_not_taken_over(vm)
             vm.resume()
             logger.debug('successfully, resume vm [uuid:%s]' % cmd.uuid)
         except kvmagent.KvmError as e:
@@ -9080,6 +9097,7 @@ class VmPlugin(kvmagent.KvmAgent):
             self._record_operation(cmd.uuid, self.VM_OP_REBOOT)
 
             vm = get_vm_by_uuid(cmd.uuid)
+            self._check_volumes_not_taken_over(vm)
             vm.reboot(cmd)
             self.collect_vm_virtualizer_info(cmd.uuid, rsp.virtualizerInfo)
             logger.debug('successfully, reboot vm[uuid:%s]' % cmd.uuid)
