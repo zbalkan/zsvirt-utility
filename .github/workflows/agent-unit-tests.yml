@@ -3,7 +3,7 @@ name: Agent unit tests
 
 on:
   push:
-    branches: ["ci/shared-block-runtime-readiness-v3"]
+    branches: ["ci/sharedblock-startup-readiness"]
   pull_request:
     branches: ["testing"]
 
