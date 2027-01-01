@@ -266,3 +266,51 @@ def test_reports_do_not_block_the_fencer(name):
     started = []
     load_methods((name,), {'thread': NS(AsyncThread=lambda fn: started.append(fn.__name__) or fn)})
     assert started == [name]
+
+
+@pytest.mark.parametrize('outcome, rounds, expect_complete', [
+    ('exit', 1, True),
+    ('already-exited', 1, True),
+    ('still-running', 1, False),
+    ('identity-unavailable', 1, False),
+    ('signal-denied', 1, False),
+    ('start-time-unavailable', 2, False),
+])
+def test_force_fencer_completion_requires_confirmed_exit(outcome, rounds, expect_complete):
+    """Exercise the real signal selection and heartbeat with isolated effects."""
+    import errno
+    plugin, env, events = fixture_plugin(no_way=False)
+    vm = NS(uuid='vm', pid='4242', volumes=['/dev/vg/volume'])
+    state = NS(alive=True, now=1000, inventory=True)
+    env['lvm'].get_running_vm_root_volume_on_vg = lambda vg: [vm] if state.inventory else []
+    env['lvm'].check_vg_status = lambda *args: (False, 'simulated vg failure')
+    env['lvm'].drop_vg_lock = lambda vg: events.append(('drop-lock', vg))
+    env['lvm'].remove_device_map_for_vg_except = lambda *args: events.append(('remove-map',))
+    env['lvm'].deactive_lv = lambda *args: events.append(('deactivate',))
+    env['linux'].linux_lsof = lambda path: ['vm'] if state.alive else []
+    env['linux'].read_file = lambda path: proc_stat('777') if state.alive and outcome != 'start-time-unavailable' else None
+    plugin.sblk_health_checker.get_record_vm_device_map = lambda vg: None
+
+    def signal_process(pid, sig):
+        events.append(('signal', pid))
+        if outcome == 'signal-denied':
+            raise OSError(errno.EPERM, 'simulated denial')
+        if outcome == 'already-exited':
+            state.alive = False
+            raise OSError(errno.ESRCH, 'simulated exit')
+        if outcome == 'exit':
+            state.alive = False
+
+    env.update(os=NS(kill=signal_process, path=NS(exists=lambda path: state.alive)),
+               signal=NS(SIGKILL=9), errno=errno, host_storage_name='sharedblock',
+               _pid_cmdline_has_uuid=lambda *args: outcome != 'identity-unavailable',
+               time=NS(time=lambda: state.now, sleep=lambda seconds: setattr(state, 'now', state.now + seconds)))
+    load_methods(('signal_sharedblock_vms', 'not_exec_kill_vm'), env)
+    for _ in range(rounds):
+        env['do_heartbeat_on_sharedblock'](plugin, None)
+        assert not any('unexpected traceback' in str(event) or 'stopped abnormally' in str(event)
+                       for event in events), events
+        state.now += 60
+        state.inventory = False
+    assert bool(plugin.sblk_health_checker.fired_vgs) == expect_complete
+    assert any(event[0] == 'drop-lock' for event in events) == expect_complete
