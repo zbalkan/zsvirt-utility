@@ -1739,15 +1739,24 @@ def _need_retry_active_lv(arg, exception):
         logger.warn("stop waiting lv[path:%s] lock owner: %s" % (path, e))
         return False
 
-def get_other_exclusive_owner(path):
-    # type: (str) -> str
-    """Return the id of another host that owns the volume lease exclusively, or None.
+def get_other_exclusive_owner(path, require_readable=False):
+    # type: (str, bool) -> str
+    """Return the exclusive remote owner, or None.
 
-    None also covers "cannot tell": callers act only on a proof that the volume was taken over.
+    By default, an unreadable lease is not proof of takeover. When a caller
+    requires readable ownership, propagate errors for known sanlock volumes.
     """
+    known_sanlock = False
     try:
-        lv_attr = get_lv_attr(path, "lv_uuid", "lv_lockargs")
-        vg_uuid = get_vg_uuid(path)
+        if require_readable:
+            lv_attr = get_lv_attr(path, "lv_uuid", "lv_lockargs", "vg_lock_type", "vg_name")
+            if lv_attr.get("vg_lock_type") != "sanlock":
+                return None
+            known_sanlock = True
+            vg_uuid = lv_attr["vg_name"]
+        else:
+            lv_attr = get_lv_attr(path, "lv_uuid", "lv_lockargs")
+            vg_uuid = get_vg_uuid(path)
         _, local_host_id, lvmlock_path = get_lockspace(vg_uuid).split(":")[:3]
         lease_size = sanlock.sector_size_to_align_size(sanlock.get_sector_size(vg_uuid))
         lock_offset = int(lv_attr.get("lv_lockargs").rsplit(":", 1)[-1])
@@ -1757,13 +1766,14 @@ def get_other_exclusive_owner(path):
         resource = sanlock.Resource(o, local_host_id, align_size=lease_size)
         if resource.resource_name != lv_attr.get("lv_uuid"):
             raise Exception("unexpected resource %s" % resource.resource_name)
+        if resource.lock_type != 'ex' or resource.owners[0] == str(int(local_host_id)):
+            return None
+        return resource.owners[0]
     except Exception as e:
         logger.warn("cannot read the lease owner of lv[path:%s]: %s" % (path, e))
+        if known_sanlock:
+            raise
         return None
-
-    if resource.lock_type != 'ex' or resource.owners[0] == str(int(local_host_id)):
-        return None
-    return resource.owners[0]
 
 
 def is_lease_lost(vg_uuid):

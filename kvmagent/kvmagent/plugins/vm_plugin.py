@@ -9064,7 +9064,11 @@ class VmPlugin(kvmagent.KvmAgent):
             path = VmPlugin.get_source_file_by_disk(disk)
             if not path or not path.startswith('/dev/'):
                 continue
-            owner = lvm.get_other_exclusive_owner(path)
+            try:
+                owner = lvm.get_other_exclusive_owner(path, require_readable=True)
+            except Exception as e:
+                raise kvmagent.KvmError('cannot confirm ownership of volume[path:%s] of vm[uuid:%s]: %s; retry when storage is available'
+                                        % (path, vm.uuid, e))
             if owner is not None:
                 raise kvmagent.KvmError('volume[path:%s] of vm[uuid:%s] is owned by another host[hostId:%s] now, the vm must not run here'
                                         % (path, vm.uuid, owner))
